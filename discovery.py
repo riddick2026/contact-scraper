@@ -97,6 +97,9 @@ TRADES = {
               stem="paint", search_alt=("house painters", "painting company")),
         Trade("Landscaping", "Landscapers", "landscaping company", specialties=("BW",), name_words=("LANDSCAP",),
               stem="landscap", search_alt=("landscaper", "landscape contractor")),
+        Trade("Flooring", "Flooring", "flooring contractor", specialties=("SK",), name_words=("FLOOR", "CARPET"),
+              stem="floor", search_alt=("flooring company", "flooring installation", "floor installers",
+                                        "hardwood flooring")),
     ]
 }
 

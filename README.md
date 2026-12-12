@@ -5,7 +5,7 @@ An end-to-end vendor discovery tool: pick trades and areas, and it finds license
 ## Scan (🛰️ the home page)
 
 1. **State:** Washington, Oregon, Idaho, Texas or Oklahoma. The areas and data sources change with it.
-2. **Trades:** Roofing, Gutters, Plumbing, HVAC, Electrical, Siding, Painting, Landscaping, plus any other trade typed in. Under the trades, the page shows which source each one will use in the chosen state.
+2. **Trades:** Roofing, Gutters, Plumbing, HVAC, Electrical, Siding, Painting, Landscaping, Flooring, plus any other trade typed in. Under the trades, the page shows which source each one will use in the chosen state.
 3. **Areas:** that state's region presets (with submarkets) and/or custom cities, ZIPs or 3-digit ZIP prefixes. Registry regions are ZIP- or county-based, so every town in them is included; web-search regions search the region's main cities.
 4. **Critical fields:** which fields a record needs to be in the Primary queue (default: Business name, Website, Phone, Valid email). The choice is saved and used everywhere routing happens.
 5. **Estimate** shows how many active licenses match (or that web search is used) and roughly how long a scan takes; **Start scan** runs it.

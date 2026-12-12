@@ -236,7 +236,7 @@ DIRECTORY_TITLE = re.compile(r"\b(top \d+|best \d+|\d+ best|directory|near me|li
 # Sites named after a trade itself (roofers.com, plumbers.com) are lead-generation directories
 TRADE_WORD_DOMAINS = {"roof", "roofer", "roofers", "roofing", "plumber", "plumbers", "plumbing", "gutter", "gutters",
                       "electrician", "electricians", "hvac", "contractor", "contractors", "painters", "landscapers",
-                      "siding", "handyman", "homeservices", "localpros", "pros"}
+                      "siding", "handyman", "homeservices", "localpros", "pros", "flooring", "floors"}
 
 
 def _is_directory(url: str, title: str = "") -> bool:
@@ -261,6 +261,7 @@ GENERIC_WORDS = {
     "cleanup", "works", "all", "american", "us", "usa", "wa", "washington", "or", "oregon", "elite",
     "affordable", "reliable", "local", "family", "brothers", "bros", "sons", "electric", "electrical",
     "remodeling", "builders", "building", "restoration", "install", "installation", "siding", "windows",
+    "floor", "floors", "flooring", "carpet", "carpets", "hardwood", "tile",
 }
 PLACE_WORDS = {"vancouver", "camas", "washougal", "ridgefield", "battle", "ground", "longview", "kelso",
                "chehalis", "centralia", "woodland", "yacolt", "clark", "cowlitz", "lewis", "portland",
@@ -584,7 +585,7 @@ def enrich_row(row: dict, cfg: EnrichConfig, search: WebSearch) -> dict:
 STATE_NAMES = {"WA": "Washington", "OR": "Oregon", "ID": "Idaho", "CA": "California", "MT": "Montana",
                "NV": "Nevada", "AZ": "Arizona", "UT": "Utah", "TX": "Texas", "CO": "Colorado", "OK": "Oklahoma"}
 TRADE_STEMS = ["roof", "plumb", "gutter", "drain", "sewer", "rooter", "septic", "siding", "construct",
-               "heating", "hvac", "water heater", "pipe", "leak", "remodel", "contractor"]
+               "heating", "hvac", "water heater", "pipe", "leak", "remodel", "contractor", "floor", "carpet"]
 
 
 def _location_terms(location: str) -> list[re.Pattern]:
