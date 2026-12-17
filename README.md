@@ -28,8 +28,8 @@ Each state uses its official, free contractor-license data where it exists, and 
 
 The scan then runs on its own, with a live log and progress counters:
 
-- **Stage 1: discovery.** Pulls businesses from the state's sources (above). Duplicates across trades and areas are merged by state business ID (UBI), and businesses already in the database (same UBI, name or phone) are merged into the existing record (only empty fields are filled). New records are saved immediately as *Pending*. **Max new businesses per scan** (Advanced) caps how many new ones one scan adds.
-- **Stage 2: deep dive.** For every record from Stage 1: if there's no website, a web search finds one, and it's only accepted if the site carries the registry's phone number or mentions the vendor's name, trade and area (directories, lookalikes and redirecting domains are rejected). Then up to 6 pages per site are crawled (home, contact, about, team, service areas, licensing, services, including footer links) for emails (third-party, tracking and placeholder addresses filtered out), phone numbers, contact names, street address, service area and insurance/licence claims. Found emails are checked, and the record is routed. Only empty fields are ever filled.
+- **Stage 1: discovery.** Pulls businesses from the state's sources (above). Duplicates across trades and areas are merged by state business ID (UBI), and businesses already in the database (same UBI, or same name and location) are merged into the existing record (only empty fields are filled). New records are saved immediately as *Pending*. **Max new businesses per scan** (Advanced) caps how many new ones one scan adds.
+- **Stage 2: deep dive.** For every record from Stage 1: if there's no website, a web search finds one, and it's only accepted if the site proves it's the vendor's (see [What counts as verified](#what-counts-as-verified)). Then up to 6 pages per site are crawled (home, contact, about, team, service areas, licensing, services, including footer links) for emails (third-party, tracking and placeholder addresses filtered out), phone numbers, contact names, street address, service area and insurance/licence claims. Found emails are checked, and the record is routed. Only empty fields are ever filled.
 - **Routing:** records with every critical field go to **Primary**; the rest go to **Secondary** with the missing fields listed (`[NO DOMAIN FOUND]`, `[MISSING: EMAIL]`, `[INVALID EMAIL]`, ...). Secondary records are never deleted automatically.
 
 When a scan finishes, **its results appear at the bottom of the Scan page**: every business that scan found (marked *New* or *Already in database*), with Primary/Secondary counts and a queue switcher, editable in place, with the same Save, Rescan, Check emails, Promote/Demote/Auto-route and export tools as the Database viewer. Pick an earlier scan under Recent scans to work with its results instead; a business found again by a later scan appears in both scans' results.
@@ -182,14 +182,32 @@ Azure installs `requirements.txt` during the deploy. App settings (`AZURE_SQL_SE
 
 Anyone in the directory can already sign in. To restrict it to named people, in the Azure portal open **Microsoft Entra ID → Enterprise applications → Contact Scraper → Properties**, set **Assignment required** to Yes, then add people under **Users and groups**.
 
-## Optional: better name detection
+## What counts as verified
 
-Install spaCy and its English model; the scraper uses it automatically when present.
+The app saves a value only when a source states it, and keeps a link to that source (**Where each value came from** in the Database viewer, `Sources` in exports).
+
+- **Website found by search:** accepted only if the site shows the business's registry phone number, its license number or state ID, or its full legal name together with its street address and ZIP. The reason is saved as **Website proof**. A similar name is never enough.
+- **Email:** must appear on the verified site and be on the site's own domain or a personal mailbox provider (Gmail, Comcast and so on). An address on another company's domain keeps a record out of Primary.
+- **Contact name:** the registry's owner, or a name the site labels with a role ("Jane Roe, Owner").
+- **Phone, address, city:** the registry's. Without a registry entry, what the site states; if a site shows several equally, the field stays empty.
+- **Businesses found by web search:** the site must state a business name, the trade (in its title, headings, description or domain) and the area.
+- **Merging:** records with the same name or phone number are merged only if their license, state ID or location also agrees.
+
+Two limits: "licensed, bonded & insured" wording is the vendor's own claim, not proof of coverage, and the email check confirms that a domain accepts mail, not that the mailbox exists.
+
+### Correct records saved by older versions
+
+`correct_db.py` re-checks every record by these rules. Run it on your own computer (some sites block Azure's addresses), signed in with `az login`:
 
 ```bash
-.venv/bin/pip install spacy
-.venv/bin/python -m spacy download en_core_web_sm
+.venv/bin/python migrate.py ContactScraper            # adds the new columns
+.venv/bin/python correct_db.py ContactScraper         # checks everything, changes nothing, writes a list
+.venv/bin/python correct_db.py ContactScraper --apply # saves those corrections and writes the final list
 ```
+
+The lists are Excel files in `reports/` (not committed). Records edited by hand are listed but not changed unless you add `--include-edited` to both commands. Old values are kept in `dbo.VendorCorrections`; `--undo RUN_ID` restores them.
+
+Run the tests with `.venv/bin/python -m pytest` (`pip install pytest` first).
 
 ## Files
 
@@ -198,6 +216,8 @@ Install spaCy and its English model; the scraper uses it automatically when pres
 - `pipeline.py`: the background scan pipeline (Stage 1, Stage 2 deep dive, routing, resume)
 - `discovery.py`: Stage 1 sources per state (WA, OR, TX registries; web-search discovery), trades and area presets
 - `routing.py`: critical fields and Primary/Secondary routing
+- `evidence.py`: the proof rules for websites, emails and other values
+- `correct_db.py`: re-checks and corrects saved records, with a list and undo
 - `migrate.py`: brings a database's structure up to date (run by deploy.sh)
 - `deploy.sh`: deploys the committed code to the test or production web app
 - `refresh_test_db.py`: replaces the test database's records with a copy of production's

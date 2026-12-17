@@ -24,7 +24,7 @@ FILTERS = {
     "Email problems": lambda df: df[df["EmailStatus"].notna() & ~df["EmailStatus"].map(checks.email_status_is_ok)
                                     & ~ui.is_gap(df["Email"])],
     "Emails not checked yet": lambda df: df[~ui.is_gap(df["Email"]) & df["EmailCheckedAt"].isna()],
-    "Website needs checking": lambda df: df[df["WebsiteSource"].isin([enrich.SRC_LOW, enrich.SRC_NONE])
+    "Website needs checking": lambda df: df[df["WebsiteSource"].isin([enrich.SRC_LOW, enrich.SRC_UNVERIFIED, enrich.SRC_NONE])
                                            | ui.is_gap(df["Website"])],
     "Edited by hand": lambda df: df[df["LastEdited"].notna()],
 }

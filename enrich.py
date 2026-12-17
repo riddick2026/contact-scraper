@@ -19,7 +19,8 @@ from urllib.parse import parse_qs, urlparse
 import pandas as pd
 import requests
 
-from scraper import HEADERS, INSURANCE_UNKNOWN, normalize_url, scrape_url
+import evidence
+from scraper import HEADERS, INSURANCE_UNKNOWN, crawl_site, normalize_url, scrape_url
 
 # --------------------------------------------------------------------------- #
 # Placeholders: chosen so gaps are easy to filter/spot in the output sheet
@@ -32,7 +33,8 @@ SEARCH_FAILED = "Search failed"      # the web search itself errored (rate limit
 
 SRC_PROVIDED = "Provided"
 SRC_FOUND = "Found by search"
-SRC_LOW = "Found by search (verify)"
+SRC_LOW = "Found by search (verify)"  # written by older versions; treated as unproven
+SRC_UNVERIFIED = "Unverified"           # kept for review, but never counts as the vendor's website
 SRC_NONE = "No match found"
 SRC_FAILED = "Search failed"
 SRC_NO_NAME = "No vendor name"
@@ -64,18 +66,13 @@ def vendor_type(value) -> str | None:
     return min(hits)[1] if hits else None  # "Roofing & Gutters" -> Roofers: first-named trade
 
 
-def guess_vendor_type(text: str, min_mentions: int = 3) -> str | None:
-    """Most-mentioned trade in a page's text, if it's mentioned enough to be meaningful."""
-    counts = {t: len(p.findall(text or "")) for t, p in _TYPE_PATTERNS.items()}
-    best = max(counts, key=counts.get)
-    return best if counts[best] >= min_mentions else None
-
 # Values this app writes for gaps: treated as blank when a sheet is re-run
 PLACEHOLDERS = {NOT_FOUND, NO_WEBSITE, SITE_UNREACHABLE, SEARCH_FAILED, INSURANCE_UNKNOWN}
 
 # Cells with these values get highlighted in the Excel export
 WARN_VALUES = {NOT_FOUND, INSURANCE_UNKNOWN, SRC_LOW}
 BAD_VALUES = {NO_WEBSITE, SITE_UNREACHABLE, SEARCH_FAILED, SRC_NONE, SRC_FAILED, SRC_NO_NAME}
+
 
 # --------------------------------------------------------------------------- #
 # Loading
@@ -280,12 +277,21 @@ def _name_tokens(name: str) -> list[str]:
 
 
 def _token_in(token: str, root: str) -> bool:
-    variants = {token}
-    if re.fullmatch(r"[a-z]n[a-z]", token):            # jnj -> jj, jandj
-        variants |= {token[0] + token[2], token[0] + "and" + token[2]}
-    if token.endswith("s") and len(token) > 4:           # eds -> ed, rivers -> river
-        variants.add(token[:-1])
-    return any(v in root for v in variants)
+    """Whether a name word is in a run-together domain. Short words and initials must start it."""
+    if re.fullmatch(r"[a-z]n[a-z]", token):            # "E & L": eandl..., enl..., el...
+        return root.startswith((token, token[0] + "and" + token[2], token[0] + token[2]))
+    if len(token) <= 3:
+        return root.startswith(token)
+    return token in root or (token.endswith("s") and token[:-1] in root)
+
+
+def _token_in_words(token: str, words: list[str]) -> bool:
+    """Whether a name word is a whole word of a title (never letters inside another word)."""
+    if re.fullmatch(r"[a-z]n[a-z]", token):
+        joined = f" {' '.join(words)} "
+        return any(f" {v} " in joined for v in (token, f"{token[0]} and {token[2]}", f"{token[0]} {token[2]}",
+                                                token[0] + token[2]))
+    return token in words or (token.endswith("s") and token[:-1] in words)
 
 
 def score_candidate(vendor: str, url: str, title: str, location: str = "") -> tuple[float, float]:
@@ -310,9 +316,8 @@ def score_candidate(vendor: str, url: str, title: str, location: str = "") -> tu
     if len(tokens) >= 2 and len(root) >= 2 and root.startswith("".join(t[0] for t in tokens)) \
             and len(root) <= len(tokens) + 4:
         domain = max(domain, 0.8)  # acronym domain, e.g. "nsd" for "NSD Enterprises"
-    title_words = " ".join(re.findall(r"[a-z0-9]+", title.lower()))
-    title_score = sum(_token_in(t, title_words.replace(" ", "")) or t in title_words.split()
-                      for t in key) / len(key)
+    title_words = re.findall(r"[a-z0-9]+", title.lower())
+    title_score = sum(_token_in_words(t, title_words) for t in key) / len(key)
     return domain, title_score
 
 
@@ -484,32 +489,59 @@ class WebSearch:
         raise SearchError("; ".join(dict.fromkeys(errors))[:300] or "all search engines failed")
 
 
-def find_website(search: WebSearch, vendor: str, location: str = "") -> tuple[str, str]:
-    """Return (homepage url or '', source label). On failure the reason is in search.errors."""
-    query = f"{vendor} {location}".strip()
+def website_candidates(search: WebSearch, vendor: str, location: str = "", phone: str = "",
+                       limit: int = 4) -> list[str]:
+    """Homepages worth opening to look for proof, best name match first. Raises SearchError.
+
+    The scores only decide which sites to open first. Being on this list says nothing about who owns
+    the site: callers must confirm it with evidence.website_proof before saving anything from it.
+    """
+    queries = [f"{vendor} {location}".strip()] + ([f'"{phone}" {vendor}'] if phone else [])
+    scored: dict[str, float] = {}
+    errors = []
+    for query in queries:
+        try:
+            results = search.search(query)
+        except SearchError as exc:
+            errors.append(exc)
+            continue
+        for rank, r in enumerate(results):
+            url, title = r["url"], r["title"]
+            if not url.startswith("http") or _is_directory(url, title):
+                continue
+            domain, title_score = score_candidate(vendor, url, title, location)
+            home = _homepage(url)
+            scored[home] = max(scored.get(home, -1.0), domain + 0.5 * title_score - 0.02 * rank)
+    if errors and len(errors) == len(queries):
+        raise errors[0]
+    return sorted(scored, key=scored.get, reverse=True)[:limit]
+
+
+def find_website(search: WebSearch, vendor: str, location: str, proof, max_pages: int = 3,
+                 phone: str = "", crawl=None) -> tuple[str, str, str, list[str]]:
+    """(homepage or '', source label, proof, sites opened and rejected).
+
+    `proof(result)` returns the reason a crawled site is the vendor's own, or None.
+    """
     try:
-        results = search.search(query)
+        candidates = website_candidates(search, vendor, location, phone)
     except SearchError as exc:
         search_errors[vendor] = str(exc)
-        return "", SRC_FAILED
-
-    best, best_key = None, (-1.0, -1.0)
-    for rank, r in enumerate(results):
-        url, title = r["url"], r["title"]
-        if not url.startswith("http") or _is_directory(url, title):
+        return "", SRC_FAILED, "", []
+    rejected = []
+    for url in candidates:
+        result = (crawl or crawl_site)(url, max_pages)
+        if not (result.status.startswith("OK") and result.pages_scraped):
+            rejected.append(f"{url} (didn't load)")
             continue
-        domain, title_score = score_candidate(vendor, url, title, location)
-        key = (domain + 0.5 * title_score - 0.02 * rank, domain)
-        if key > best_key:
-            best, best_key = (url, domain, title_score), key
-    if not best:
-        return "", SRC_NONE
-    url, domain, title_score = best
-    if domain >= 0.8:
-        return _homepage(url), SRC_FOUND
-    if domain >= 0.5 or title_score >= 0.99:
-        return _homepage(url), SRC_LOW
-    return "", SRC_NONE
+        landed = _homepage(result.pages_scraped[0])  # judge the site we actually landed on after redirects
+        if _is_directory(landed):
+            continue
+        why = proof(result)
+        if why:
+            return landed, SRC_FOUND, why, rejected
+        rejected.append(landed)
+    return "", SRC_NONE, "", rejected
 
 
 # --------------------------------------------------------------------------- #
@@ -538,7 +570,10 @@ def enrich_row(row: dict, cfg: EnrichConfig, search: WebSearch) -> dict:
     if url:
         source = SRC_PROVIDED
     elif vendor:
-        url, source = find_website(search, vendor, f"{location} {cfg.extra_search_terms}".strip())
+        trusted = evidence.phone_digits(row.get(cfg.phone_col, "")) if cfg.phone_col else set()
+        url, source, _, _ = find_website(
+            search, vendor, f"{location} {cfg.extra_search_terms}".strip(),
+            lambda res: evidence.website_proof({"VendorName": vendor}, res.text, res.phones, trusted))
     else:
         url, source = "", SRC_NO_NAME
     out[OUT_SOURCE] = source
@@ -557,22 +592,8 @@ def enrich_row(row: dict, cfg: EnrichConfig, search: WebSearch) -> dict:
         out.update({f: SITE_UNREACHABLE for f in DATA_FIELDS})
         out[OUT_STATUS] = result.status
         return out
+    result.emails = {e for e in result.emails if evidence.email_belongs(e, url)}
 
-    if source in (SRC_FOUND, SRC_LOW):
-        source = _confirm_match(source, result, row, cfg, location)
-        verdict, why = ("ok", "") if source == SRC_PHONE_MATCH else site_matches_vendor(
-            vendor, url, result.text, f"{location} {cfg.extra_search_terms}")
-        if verdict == "verify":
-            source = SRC_LOW
-        if verdict == "reject":
-            # Data from someone else's site is worse than no data
-            out.update({OUT_WEBSITE: NO_WEBSITE, OUT_SOURCE: SRC_NONE, OUT_STATUS: f"No website found ({why})"})
-            out.update({f: NO_WEBSITE for f in DATA_FIELDS})
-            return out
-        source = SRC_FOUND if source == SRC_PHONE_MATCH else source
-        out[OUT_SOURCE] = source
-
-    out[OUT_TYPE] = out[OUT_TYPE] or guess_vendor_type(result.text) or ""
     out[OUT_NAME] = ", ".join(sorted(clean_names(sorted(result.names), vendor))) or NOT_FOUND
     out[OUT_EMAIL] = ", ".join(sorted(result.emails)) or NOT_FOUND
     out[OUT_PHONE] = ", ".join(sorted(result.phones)) or NOT_FOUND
@@ -580,52 +601,6 @@ def enrich_row(row: dict, cfg: EnrichConfig, search: WebSearch) -> dict:
     missing = [f for f in DATA_FIELDS if out[f] in (NOT_FOUND, INSURANCE_UNKNOWN)]
     out[OUT_STATUS] = "Complete" if not missing else "Partial - missing " + ", ".join(missing)
     return out
-
-
-STATE_NAMES = {"WA": "Washington", "OR": "Oregon", "ID": "Idaho", "CA": "California", "MT": "Montana",
-               "NV": "Nevada", "AZ": "Arizona", "UT": "Utah", "TX": "Texas", "CO": "Colorado", "OK": "Oklahoma"}
-TRADE_STEMS = ["roof", "plumb", "gutter", "drain", "sewer", "rooter", "septic", "siding", "construct",
-               "heating", "hvac", "water heater", "pipe", "leak", "remodel", "contractor", "floor", "carpet"]
-
-
-def _location_terms(location: str) -> list[re.Pattern]:
-    """Whole-word patterns for each city/state word; state codes match case-sensitively."""
-    pats = []
-    for word in re.findall(r"[A-Za-z]+", location):
-        if len(word) == 2 and word.upper() in STATE_NAMES:
-            pats += [re.compile(rf"\b{word.upper()}\b"), re.compile(rf"\b{STATE_NAMES[word.upper()]}\b", re.I)]
-        elif len(word) >= 3:
-            pats.append(re.compile(rf"\b{re.escape(word)}\b", re.I))
-    return pats
-
-
-def site_matches_vendor(vendor: str, url: str, text: str, location: str = "") -> tuple[str, str]:
-    """Sanity-check a search-found site against the vendor: ("ok" | "verify" | "reject", reason).
-
-    The page must mention the vendor's distinctive name words (or carry them in its domain) and
-    its trade, when the name has one; otherwise it's rejected. This rejects directories and
-    unrelated sites ("Lions Rooter" -> detroitlions.com). Not mentioning the vendor's city/state
-    rejects a weak domain match (likely a namesake elsewhere) but only flags a strong one for
-    checking, since many sites render their text with JavaScript.
-    """
-    low = text.lower()
-    root = re.sub(r"[^a-z0-9]", "", _registered_domain(urlparse(url).hostname or "").split(".")[0])
-    tokens = _name_tokens(vendor)
-    distinct = [t for t in tokens if t not in GENERIC_WORDS and t not in PLACE_WORDS] or tokens
-    flat = re.sub(r"[^a-z0-9]", "", low)
-    hits = sum(bool(_token_in(t, root) or re.search(rf"\b{re.escape(t)}", low) or _token_in(t, flat[:20000]))
-               for t in distinct)
-    # Short names must match in full; longer ones may include abbreviations ("Cnst", "Svcs") a site never uses
-    if hits < (len(distinct) if len(distinct) < 3 else max(2, round(0.6 * len(distinct)))):
-        return "reject", "site doesn't mention the vendor's name"
-    trades = [stem for stem in TRADE_STEMS if stem in vendor.lower()]
-    if trades and not any(stem in low for stem in trades):
-        return "reject", "site isn't about the vendor's trade"
-    places = _location_terms(location)
-    if places and not any(p.search(text) for p in places):
-        strong = score_candidate(vendor, url, "", location)[0] >= 0.8
-        return ("verify" if strong else "reject"), "site doesn't mention the vendor's area"
-    return "ok", ""
 
 
 def clean_names(names: list[str], vendor: str) -> list[str]:
@@ -658,19 +633,6 @@ def _match_output_col(field: str, norm: str) -> bool:
 
 def _digits(s: str) -> list[str]:
     return [d[-10:] for d in (re.sub(r"\D", "", p) for p in re.split(r"[,;/]|\bor\b", s)) if len(d) >= 10]
-
-
-def _confirm_match(source: str, result, row: dict, cfg: EnrichConfig, location: str) -> str:
-    """Upgrade/downgrade a search match using the sheet's phone number and city."""
-    sheet_phones = set(_digits(str(row.get(cfg.phone_col, "")))) if cfg.phone_col else set()
-    site_phones = {d[-10:] for d in (re.sub(r"\D", "", p) for p in result.phones)}
-    text_digits = re.sub(r"\D", "", result.text)
-    if sheet_phones and (sheet_phones & site_phones or any(p in text_digits for p in sheet_phones)):
-        return SRC_PHONE_MATCH  # the vendor's own phone number is on the site
-    city_words = [w for w in re.findall(r"[a-z]{3,}", location.lower())]
-    if city_words and not any(re.search(rf"\b{re.escape(w)}\b", result.text, re.I) for w in city_words):
-        return SRC_LOW  # site never mentions the vendor's city: probably a namesake elsewhere
-    return source
 
 
 def flag_shared_sites(rows: list[dict], mapping: dict[str, str], vendor_col: str) -> None:

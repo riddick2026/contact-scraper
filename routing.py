@@ -7,6 +7,7 @@ promoted or demoted by hand (QueueLocked) is never moved by automatic routing.
 from __future__ import annotations
 
 import checks
+import evidence
 
 PRIMARY, SECONDARY = "Primary", "Secondary"
 QUEUES = [PRIMARY, SECONDARY]
@@ -19,8 +20,26 @@ def _filled(value) -> bool:
     return value is not None and str(value).strip().lower() not in GAPS
 
 
+UNPROVEN_SOURCES = {"Unverified", "Found by search (verify)"}
+
+
 def _website(r) -> bool:
-    return _filled(r.get("Website"))
+    """A website counts only once it's proven to be the vendor's (see evidence.website_proof)."""
+    return _filled(r.get("Website")) and r.get("WebsiteSource") not in UNPROVEN_SOURCES
+
+
+def _website_label(r) -> str:
+    return "[WEBSITE NOT VERIFIED]" if _filled(r.get("Website")) else "[NO DOMAIN FOUND]"
+
+
+def _email_matches(r) -> bool:
+    """Entered by a person, or every address is on the vendor's own domain or a mailbox provider."""
+    if evidence.load_sources(r.get("FieldSources")).get("Email") == evidence.HAND_ENTERED:
+        return True
+    if not _filled(r.get("Website")):
+        return True  # nothing to compare with; came from a spreadsheet or a person
+    addresses = [a.strip() for a in str(r.get("Email") or "").split(",") if "@" in a]
+    return all(evidence.email_belongs(a, r.get("Website")) for a in addresses)
 
 
 def _phone(r) -> bool:
@@ -32,7 +51,7 @@ def _email(r) -> bool:
 
 
 def _valid_email(r) -> bool:
-    return _email(r) and checks.email_status_is_ok(r.get("EmailStatus"))
+    return _email(r) and checks.email_status_is_ok(r.get("EmailStatus")) and _email_matches(r)
 
 
 def _valid_email_label(r) -> str:
@@ -40,13 +59,15 @@ def _valid_email_label(r) -> str:
         return "[MISSING: EMAIL]"
     if not r.get("EmailStatus"):
         return "[EMAIL NOT CHECKED]"
+    if not _email_matches(r):
+        return "[EMAIL FROM ANOTHER COMPANY]"
     return "[INVALID EMAIL]"
 
 
 # label -> (test, missing-field indicator)
 CRITICAL_FIELDS = {
     "Business name": (lambda r: _filled(r.get("VendorName")), "[MISSING: NAME]"),
-    "Website": (_website, "[NO DOMAIN FOUND]"),
+    "Website": (_website, _website_label),
     "Phone": (_phone, "[MISSING: PHONE]"),
     "Email": (_email, "[MISSING: EMAIL]"),
     "Valid email": (_valid_email, _valid_email_label),

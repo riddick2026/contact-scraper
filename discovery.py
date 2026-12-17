@@ -24,7 +24,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -412,41 +412,53 @@ def _wa_where(trade: Trade, area: AreaFilter) -> str:
     return f"contractorlicensestatus='ACTIVE' AND {_wa_trade_clause(trade)} AND {area.soql()}"
 
 
+def _wa_item(r: dict, vendor_type: str) -> Discovered:
+    zip5 = (r.get("zip") or "")[:5] or None
+    city = (r.get("city") or "").title() or None
+    return Discovered(
+        name=tidy_name(r.get("businessname", "")), vendor_type=vendor_type, state="WA",
+        phone=tidy_phone(r.get("phonenumber")), city=city, zip=zip5,
+        address=_address(" ".join(x for x in (r.get("address1"), r.get("address2")) if x), city,
+                         r.get("state") or "WA", zip5),
+        region=region_for("WA", zip5, r.get("city"), None), owner=tidy_person(r.get("primaryprincipalname")),
+        ubi=r.get("ubi"), license_number=r.get("contractorlicensenumber"), source=SOURCE_WA)
+
+
 def discover_wa(trade: Trade, area: AreaFilter) -> list[Discovered]:
-    out = []
-    for r in _get_json(WA_URL, _wa_where(trade, area)):
-        zip5 = (r.get("zip") or "")[:5] or None
-        city = (r.get("city") or "").title() or None
-        out.append(Discovered(
-            name=tidy_name(r.get("businessname", "")), vendor_type=trade.vendor_type, state="WA",
-            phone=tidy_phone(r.get("phonenumber")), city=city, zip=zip5,
-            address=_address(" ".join(x for x in (r.get("address1"), r.get("address2")) if x), city,
-                             r.get("state") or "WA", zip5),
-            region=region_for("WA", zip5, r.get("city"), None), owner=tidy_person(r.get("primaryprincipalname")),
-            ubi=r.get("ubi"), license_number=r.get("contractorlicensenumber"), source=SOURCE_WA))
-    return out
+    return [_wa_item(r, trade.vendor_type) for r in _get_json(WA_URL, _wa_where(trade, area))]
 
 
 # --------------------------------------------------------------------------- #
 # Oregon: CCB (all contractors, with insurance and bond) + Building Codes Division (trade licenses)
 # --------------------------------------------------------------------------- #
 
+def _or_ccb_item(r: dict, vendor_type: str) -> Discovered:
+    zip5 = (r.get("zip_code") or "")[:5] or None
+    city = tidy_city(r.get("city"), "OR")
+    ins = _insurance(r.get("ins_company"), r.get("ins_amount"), r.get("ins_exp_date"))
+    bond = _insurance(r.get("bond_company"), r.get("bond_amount"), r.get("bond_exp_date"), "Bond")
+    return Discovered(
+        name=tidy_name(r.get("full_name", "")), vendor_type=vendor_type, state="OR",
+        phone=tidy_phone(r.get("phone_number")), city=city, zip=zip5,
+        address=_address(r.get("address"), city, r.get("state") or "OR", zip5),
+        region=region_for("OR", zip5, r.get("city"), r.get("county_name")), owner=tidy_person(r.get("rmi_name")),
+        license_number=f"CCB {r.get('license_number')}" if r.get("license_number") else None,
+        insurance="; ".join(x for x in (ins, bond) if x) or None, source=SOURCE_OR_CCB)
+
+
 def discover_or_ccb(trade: Trade, area: AreaFilter) -> list[Discovered]:
     where = "(" + " OR ".join(_name_clause(trade, "full_name")) + ") AND " + area.soql("zip_code", "city")
-    out = []
-    for r in _get_json(OR_CCB_URL, where):
-        zip5 = (r.get("zip_code") or "")[:5] or None
-        city = tidy_city(r.get("city"), "OR")
-        ins = _insurance(r.get("ins_company"), r.get("ins_amount"), r.get("ins_exp_date"))
-        bond = _insurance(r.get("bond_company"), r.get("bond_amount"), r.get("bond_exp_date"), "Bond")
-        out.append(Discovered(
-            name=tidy_name(r.get("full_name", "")), vendor_type=trade.vendor_type, state="OR",
-            phone=tidy_phone(r.get("phone_number")), city=city, zip=zip5,
-            address=_address(r.get("address"), city, r.get("state") or "OR", zip5),
-            region=region_for("OR", zip5, r.get("city"), r.get("county_name")), owner=tidy_person(r.get("rmi_name")),
-            license_number=f"CCB {r.get('license_number')}" if r.get("license_number") else None,
-            insurance="; ".join(x for x in (ins, bond) if x) or None, source=SOURCE_OR_CCB))
-    return out
+    return [_or_ccb_item(r, trade.vendor_type) for r in _get_json(OR_CCB_URL, where)]
+
+
+def _or_bcd_item(r: dict, vendor_type: str) -> Discovered:
+    zip5 = (r.get("zipcode") or "")[:5] or None
+    city = tidy_city(r.get("city"), "OR")
+    return Discovered(
+        name=tidy_name(r.get("dba") or r.get("full_name", "")), vendor_type=vendor_type, state="OR",
+        city=city, zip=zip5, address=_address(r.get("addr1"), city, r.get("state") or "OR", zip5),
+        region=region_for("OR", zip5, r.get("city"), r.get("county")),
+        license_number=f"OR BCD {r.get('licnbr')}" if r.get("licnbr") else None, source=SOURCE_OR_BCD)
 
 
 def discover_or_bcd(trade: Trade, area: AreaFilter) -> list[Discovered]:
@@ -454,16 +466,7 @@ def discover_or_bcd(trade: Trade, area: AreaFilter) -> list[Discovered]:
         return []
     types = " OR ".join(f"lictype like '{t}%'" for t in trade.or_bcd)
     where = f"({types}) AND {area.soql('zipcode', 'city')}"
-    out = []
-    for r in _get_json(OR_BCD_URL, where):
-        zip5 = (r.get("zipcode") or "")[:5] or None
-        city = tidy_city(r.get("city"), "OR")
-        out.append(Discovered(
-            name=tidy_name(r.get("dba") or r.get("full_name", "")), vendor_type=trade.vendor_type, state="OR",
-            city=city, zip=zip5, address=_address(r.get("addr1"), city, r.get("state") or "OR", zip5),
-            region=region_for("OR", zip5, r.get("city"), r.get("county")),
-            license_number=f"OR BCD {r.get('licnbr')}" if r.get("licnbr") else None, source=SOURCE_OR_BCD))
-    return out
+    return [_or_bcd_item(r, trade.vendor_type) for r in _get_json(OR_BCD_URL, where)]
 
 
 # --------------------------------------------------------------------------- #
@@ -476,6 +479,20 @@ def _tx_csz(text: str | None) -> tuple[str | None, str | None]:
     return (m.group(1).title(), m.group(2)) if m else (None, None)
 
 
+def _tx_tdlr_item(r: dict, vendor_type: str) -> Discovered:
+    city, zip5 = _tx_csz(r.get("business_city_state_zip"))
+    county = (r.get("business_county") or "").title() or None
+    return Discovered(
+        name=tidy_name(r.get("business_name") or tidy_person(r.get("owner_name")) or ""),
+        vendor_type=vendor_type, state="TX", phone=tidy_phone(r.get("business_telephone")),
+        city=city, zip=zip5,
+        address=(_address(r.get("business_address_line1"), city, "TX", zip5) if city
+                 else f"{county} County, TX" if county else None),
+        region=region_for("TX", zip5, city, r.get("business_county")), owner=tidy_person(r.get("owner_name")),
+        license_number=f"TDLR {r.get('license_number')}" if r.get("license_number") else None,
+        source=SOURCE_TX_TDLR)
+
+
 def discover_tx_tdlr(trade: Trade, area: AreaFilter) -> list[Discovered]:
     if not trade.tx_tdlr:
         return []
@@ -486,17 +503,7 @@ def discover_tx_tdlr(trade: Trade, area: AreaFilter) -> list[Discovered]:
     place = " OR ".join([x for x in [county] if x] + city_clauses + zip_clauses) or "1=1"
     out = []
     for r in _get_json(TX_TDLR_URL, f"license_type in ({types}) AND ({place})"):
-        city, zip5 = _tx_csz(r.get("business_city_state_zip"))
-        county = (r.get("business_county") or "").title() or None
-        out.append(Discovered(
-            name=tidy_name(r.get("business_name") or tidy_person(r.get("owner_name")) or ""),
-            vendor_type=trade.vendor_type, state="TX", phone=tidy_phone(r.get("business_telephone")),
-            city=city, zip=zip5,
-            address=(_address(r.get("business_address_line1"), city, "TX", zip5) if city
-                     else f"{county} County, TX" if county else None),
-            region=region_for("TX", zip5, city, r.get("business_county")), owner=tidy_person(r.get("owner_name")),
-            license_number=f"TDLR {r.get('license_number')}" if r.get("license_number") else None,
-            source=SOURCE_TX_TDLR))
+        out.append(_tx_tdlr_item(r, trade.vendor_type))
     return out
 
 
@@ -516,6 +523,20 @@ def _tsbpe_rows() -> list[dict]:
         return rows
 
 
+def _tx_tsbpe_item(r: dict, vendor_type: str) -> Discovered:
+    zip5 = (r.get("ZIP") or "")[:5]
+    person = " ".join(x for x in (r.get("FIRST_NAME"), r.get("MIDDLE_NAME"), r.get("LAST_NAME")) if x)
+    city = (r.get("CITY") or "").title() or None
+    return Discovered(
+        name=tidy_name(r.get("PLUMB_COMPANY") or person), vendor_type=vendor_type, state="TX",
+        phone=tidy_phone(r.get("PHONE")), city=city, zip=zip5 or None,
+        address=_address(" ".join(x for x in (r.get("ADDR1"), r.get("ADDR2")) if x), city, "TX", zip5),
+        region=region_for("TX", zip5, r.get("CITY"), r.get("COUNTY")), owner=tidy_person(person),
+        license_number=f"TSBPE {r.get('LICENSE_NBR')}" if r.get("LICENSE_NBR") else None,
+        insurance=_insurance(r.get("INSURANCE_COMPANY"), expires=r.get("INS_EXPIRY_DTE")),
+        source=SOURCE_TX_TSBPE)
+
+
 def discover_tx_tsbpe(trade: Trade, area: AreaFilter) -> list[Discovered]:
     if not trade.tx_tsbpe:
         return []
@@ -527,17 +548,78 @@ def discover_tx_tsbpe(trade: Trade, area: AreaFilter) -> list[Discovered]:
         if not ((r.get("COUNTY") or "").upper() in area.counties or (r.get("CITY") or "").upper() in area.cities
                 or any(zip5.startswith(z) for z in area.zip_prefixes)):
             continue
-        person = " ".join(x for x in (r.get("FIRST_NAME"), r.get("MIDDLE_NAME"), r.get("LAST_NAME")) if x)
-        city = (r.get("CITY") or "").title() or None
-        out.append(Discovered(
-            name=tidy_name(r.get("PLUMB_COMPANY") or person), vendor_type=trade.vendor_type, state="TX",
-            phone=tidy_phone(r.get("PHONE")), city=city, zip=zip5 or None,
-            address=_address(" ".join(x for x in (r.get("ADDR1"), r.get("ADDR2")) if x), city, "TX", zip5),
-            region=region_for("TX", zip5, r.get("CITY"), r.get("COUNTY")), owner=tidy_person(person),
-            license_number=f"TSBPE {r.get('LICENSE_NBR')}" if r.get("LICENSE_NBR") else None,
-            insurance=_insurance(r.get("INSURANCE_COMPANY"), expires=r.get("INS_EXPIRY_DTE")),
-            source=SOURCE_TX_TSBPE))
+        out.append(_tx_tsbpe_item(r, trade.vendor_type))
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Looking up one license again: the official values, and a link to see them
+# --------------------------------------------------------------------------- #
+
+def _license_parts(license_number: str | None, state: str | None) -> tuple[str, str]:
+    """('CCB', '221811') for "CCB 221811"; ('WA', 'ELFLOLF759OC') for a bare Washington number."""
+    lic = (license_number or "").strip()
+    for prefix in ("CCB", "OR BCD", "TDLR", "TSBPE"):
+        if lic.startswith(prefix + " "):
+            return prefix, lic[len(prefix):].strip()
+    return ("WA", lic) if lic and state in ("WA", STATES["WA"]) else ("", lic)
+
+
+_LOOKUPS = {"WA": (WA_URL, "contractorlicensenumber", _wa_item), "CCB": (OR_CCB_URL, "license_number", _or_ccb_item),
+            "OR BCD": (OR_BCD_URL, "licnbr", _or_bcd_item), "TDLR": (TX_TDLR_URL, "license_number", _tx_tdlr_item)}
+
+
+def source_link(license_number: str | None, state: str | None) -> str | None:
+    """A link to the official record behind a license number."""
+    kind, number = _license_parts(license_number, state)
+    if kind in _LOOKUPS:
+        url, col, _ = _LOOKUPS[kind]
+        return f"{url}?{col}={quote(number)}"
+    return TX_TSBPE_URL if kind == "TSBPE" else None
+
+
+def registry_lookup(licenses: list[tuple[str, str]], log=print) -> tuple[dict[str, list], set[str]]:
+    """Fetch official records for [(license number, state)].
+
+    Returns ({license number: [(Discovered, status)]}, license numbers that could not be checked).
+    A license that was checked but isn't in the registry maps to an empty list.
+    """
+    groups: dict[str, dict[str, str]] = {}
+    for lic, state in licenses:
+        kind, number = _license_parts(lic, state)
+        if kind:
+            groups.setdefault(kind, {})[number] = lic
+    found: dict[str, list] = {}
+    failed: set[str] = set()
+    for kind, numbers in groups.items():
+        if kind == "TSBPE":
+            try:
+                rows = _tsbpe_rows()
+            except requests.RequestException as exc:
+                log(f"Registry {kind} unavailable: {exc}")
+                failed |= set(numbers.values())
+                continue
+            found.update({lic: [] for lic in numbers.values()})
+            for r in rows:
+                if (n := str(r.get("LICENSE_NBR") or "")) in numbers:
+                    found[numbers[n]].append((_tx_tsbpe_item(r, ""), (r.get("LIC_STATUS") or "").upper()))
+            continue
+        url, col, parse = _LOOKUPS[kind]
+        keys = sorted(numbers)
+        for i in range(0, len(keys), 100):
+            chunk = keys[i:i + 100]
+            quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in chunk)
+            try:
+                rows = _get_json(url, f"{col} in ({quoted})")
+            except requests.RequestException as exc:
+                log(f"Registry {kind} unavailable for {len(chunk)} licenses: {exc}")
+                failed |= {numbers[k] for k in chunk}
+                continue
+            found.update({numbers[k]: [] for k in chunk})
+            for r in rows:
+                if (n := str(r.get(col) or "")) in numbers:
+                    found[numbers[n]].append((parse(r, ""), (r.get("contractorlicensestatus") or "ACTIVE").upper()))
+    return found, failed
 
 
 # --------------------------------------------------------------------------- #
@@ -557,7 +639,7 @@ _SLOGANY = re.compile(r"(?i)\b(best|top|near me|services?|contractors?|company|c
 
 
 def _site_name(soup: BeautifulSoup, url: str) -> str:
-    """The business name, preferring one that matches the site's domain (see _name_candidates)."""
+    """The business name as the site states it, preferring one that matches its domain; '' if it never does."""
     root = re.sub(r"[^a-z]", "", (urlparse(url).hostname or "").lower().removeprefix("www.").split(".")[0])
     # A capitalised phrase in the page that spells out the domain ("Copper Cloud Rain Gutters") is the name
     text = soup.get_text(" ", strip=True)
@@ -565,6 +647,7 @@ def _site_name(soup: BeautifulSoup, url: str) -> str:
         phrase = m.group(0)
         if len(root) >= 6 and re.sub(r"[^a-z]", "", phrase.lower()) in (root, root.removesuffix("llc")):
             return phrase
+    stated = [c for c in _name_candidates(soup, url, titles=False) if c]
     cands = [c for c in _name_candidates(soup, url) if c]
     for c in cands:
         letters = re.sub(r"[^a-z]", "", c.lower())
@@ -575,11 +658,11 @@ def _site_name(soup: BeautifulSoup, url: str) -> str:
         letters = re.sub(r"[^a-z]", "", m.group(0).lower())
         if len(root) >= 8 and root.startswith(letters) and len(letters) >= 0.7 * len(root):
             return m.group(0)
-    return cands[0] if cands else (urlparse(url).hostname or url).removeprefix("www.")
+    return stated[0] if stated else ""  # a page title or the bare domain would only be a guess
 
 
-def _name_candidates(soup: BeautifulSoup, url: str):
-    """Business-name candidates in order: schema.org data, og:site_name, the © line, title segments."""
+def _name_candidates(soup: BeautifulSoup, url: str, titles: bool = True):
+    """Business names in order: schema.org data, og:site_name, the © line, then (if wanted) title segments."""
     import json
     for tag in soup.find_all("script", type="application/ld+json"):
         try:
@@ -598,15 +681,21 @@ def _name_candidates(soup: BeautifulSoup, url: str):
     m = _COPYRIGHT.search(soup.get_text(" ", strip=True)[-3000:])
     if m and len(m.group(1).split()) <= 7:
         yield m.group(1).strip(" .,-")
+    if not titles:
+        return
     title = (soup.title.string if soup.title and soup.title.string else "").strip()
     parts = [p.strip() for p in _TITLE_SPLIT.split(title) if p.strip()]
     yield from sorted(parts, key=lambda p: (bool(_SLOGANY.search(p)), len(p)))
 
 
 def _check_candidate(url: str, trade: Trade, area: AreaFilter, place: str) -> Discovered | None:
-    """Open a search result's homepage; keep it only if it's a business in this trade and area."""
+    """Open a search result's homepage; keep it only if it states its name, this trade and this area.
+
+    `place` is the town being searched. It is not recorded as the business's city: only an address on
+    the site is.
+    """
     from enrich import _homepage, _is_directory  # local import: enrich imports scraper, not discovery
-    from scraper import HEADERS, extract_phones
+    from scraper import HEADERS, extract_addresses, extract_phones
 
     home = _homepage(url)
     try:
@@ -622,8 +711,13 @@ def _check_candidate(url: str, trade: Trade, area: AreaFilter, place: str) -> Di
         tag.decompose()
     text = soup.get_text(" ", strip=True)
     low = text.lower()
-    if not re.search(trade.stem or trade.search.split()[0], low):
-        return None  # not about this trade
+    stem = trade.stem or trade.search.split()[0]
+    page = BeautifulSoup(resp.text, "lxml")
+    description = page.find("meta", attrs={"name": "description"})
+    prominent = " ".join([urlparse(resp.url).hostname or "", (description or {}).get("content", "") or "",
+                          *(t.get_text(" ", strip=True) for t in page.find_all(["title", "h1", "h2"]))]).lower()
+    if not re.search(stem, prominent) or len(re.findall(stem, low)) < 2:
+        return None  # mentions the trade in passing at most; not what the business says it does
     state_name = STATES[area.state]
     places = [p.lower() for p in area.search_places if not p.isdigit()] + [state_name.lower()]
     if not (any(re.search(rf"\b{re.escape(p)}\b", low) for p in places)
@@ -633,14 +727,43 @@ def _check_candidate(url: str, trade: Trade, area: AreaFilter, place: str) -> Di
     codes = {re.sub(r"\D", "", p)[-10:][:3] for p in phones}
     if codes and not codes & STATE_AREA_CODES.get(area.state, set()) and not codes <= TOLL_FREE:
         return None  # only out-of-state numbers: a national lead-generation site or a namesake elsewhere
-    local = [p for p in phones if re.sub(r"\D", "", p)[-10:][:3] in STATE_AREA_CODES.get(area.state, set())]
-    phones = local or phones
-    return Discovered(name=tidy_name(_site_name(BeautifulSoup(resp.text, "lxml"), resp.url))[:120],
-                      vendor_type=trade.vendor_type, state=area.state, website=_homepage(resp.url),
-                      phone=tidy_phone(phones[0]) if phones else None, city=place,
-                      region=next((label.strip() for label in area.labels
-                                   if label.strip() in AREA_PRESETS[area.state]), None),
-                      source=SOURCE_WEB)
+    name = tidy_name(_site_name(page, resp.url))[:120]
+    if not name:
+        return None  # the site never states a business name
+    city = zip5 = address = None
+    for a in extract_addresses(page, text):
+        m = re.search(rf"([A-Za-z .'-]+),?\s+(?:{area.state}|{state_name})\.?,?\s+(\d{{5}})", a)
+        if m:
+            address, zip5 = a, m.group(2)
+            city = next((p.title() for p in sorted(area.search_places, key=len, reverse=True)
+                         if not p.isdigit() and m.group(1).strip().lower().endswith(p.lower())), None)
+            break
+    site = _homepage(resp.url)
+    return Discovered(name=name, vendor_type=trade.vendor_type, state=area.state, website=site,
+                      phone=tidy_phone(main_phone(phones, text, area.state)), city=city, zip=zip5, address=address,
+                      region=region_for(area.state, zip5, city, None) if zip5 or city else None, source=SOURCE_WEB)
+
+
+def confirm_site(url: str, vendor_type: str | None, state: str) -> Discovered | None:
+    """Re-check a business found by web search: does its site still state its name, trade and area?"""
+    trade = next((t for t in TRADES.values() if t.vendor_type == vendor_type), None) or custom_trade(vendor_type or "")
+    if not trade.stem:
+        return None
+    return _check_candidate(url, trade, build_area_filter(list(AREA_PRESETS[state]), "", state), "")
+
+
+def main_phone(phones, text: str, state: str) -> str | None:
+    """The local number a site shows most often; None if two numbers tie, since picking one would be a guess."""
+    from evidence import phone_count, phone_digits
+    codes = STATE_AREA_CODES.get(state, set())
+    by_digits = {d: p for p in phones for d in phone_digits(p)}
+    pool = {d: p for d, p in by_digits.items() if d[:3] in codes} or by_digits
+    if not pool:
+        return None
+    counts = sorted(((phone_count(d, text), d) for d in pool), reverse=True)
+    if len(counts) > 1 and counts[0][0] == counts[1][0]:
+        return None
+    return pool[counts[0][1]]
 
 
 WEB_TIME_BUDGET = 600  # seconds of web searching per trade before Stage 1 moves on

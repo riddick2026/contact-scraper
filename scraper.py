@@ -90,18 +90,14 @@ TITLES = (
 )
 
 NAME_PATTERNS = [
-    # "Contact: Jane Smith" / "Contact Person - Jane Smith" / "Name: Jane Smith"
-    re.compile(rf"(?i:contact(?:\s+person)?|attn|attention|name|ask\s+for|speak\s+(?:to|with))\s*[:\-–]\s*({FULL_NAME})"),
-    # "Jane Smith, CEO" / "Jane Smith - Founder" / "Jane Smith | Owner"
-    re.compile(rf"({FULL_NAME})\s*[,\-–|]\s*(?:the\s+)?(?:{TITLES})\b"),
-    # "CEO: Jane Smith" / "Founder Jane Smith" / "Owner - Jane Smith"
-    re.compile(rf"\b(?:{TITLES})\s*[:\-–,]?\s+({FULL_NAME})"),
-    # "Contact Jane Smith at", "email Jane Smith"
-    re.compile(rf"\b(?i:contact|email|call)\s+({FULL_NAME})\s+(?:at|on|via)\b"),
+    # Only names the page itself labels with a role. Looser phrasings ("Meet Jane Smith", "call Jane
+    # Smith at") were dropped: they also match customers, reviewers and headings.
+    # "Jane Smith, CEO" / "Jane Smith - Founder" (but not "Jane Smith, Owner of Some Other Shop")
+    re.compile(rf"({FULL_NAME})[ \t]*[,\-–|][ \t]*(?:the[ \t]+)?(?:{TITLES})\b(?!\s+(?:of|at)\b)"),
+    # "CEO: Jane Smith" / "Owner - Jane Smith"
+    re.compile(rf"\b(?:{TITLES})[ \t]*[:\-–][ \t]*({FULL_NAME})"),
     # "founded by Jane Smith", "owned and operated by Jane Smith"
-    re.compile(rf"\b(?i:founded|started|established|owned(?:\s+and\s+operated)?|run|led)\s+(?i:by)\s+({FULL_NAME})"),
-    # "Hi, I'm Jane Smith", "My name is Jane Smith", "Meet Jane Smith"
-    re.compile(rf"(?i:\bmy\s+name\s+is|\bhi,?\s+i['’]?m|\bi\s+am|\bmeet)\s+({FULL_NAME})"),
+    re.compile(rf"\b(?i:founded|owned(?:\s+and\s+operated)?)\s+(?i:by)\s+({FULL_NAME})"),
 ]
 
 # Words that look Capitalised but are never part of a person's name
@@ -198,15 +194,6 @@ COVERAGE_EXCLUDE_RE = re.compile(
     re.I,
 )
 
-# Optional NLP: use spaCy NER if the user has it installed, otherwise patterns only.
-try:  # pragma: no cover - optional dependency
-    import spacy
-
-    _NLP = spacy.load("en_core_web_sm", disable=["parser", "lemmatizer"])
-except Exception:  # noqa: BLE001 - any import/model failure just disables NER
-    _NLP = None
-
-
 # --------------------------------------------------------------------------- #
 # Result model
 # --------------------------------------------------------------------------- #
@@ -224,6 +211,7 @@ class ScrapeResult:
     text: str = ""  # visible text of scraped pages, used to sanity-check search matches
     addresses: dict[str, None] = field(default_factory=dict)       # ordered set of street addresses
     service_areas: dict[str, None] = field(default_factory=dict)   # ordered set of "serving ..." phrases
+    sources: dict[str, str] = field(default_factory=dict)          # extracted value -> page that shows it
 
     def has_contact_info(self) -> bool:
         return bool(self.emails or self.phones)
@@ -419,11 +407,6 @@ def _names_from_structured_data(soup: BeautifulSoup) -> set[str]:
         if el:
             names.add(el.get_text(" ", strip=True))
 
-    # <meta name="author">
-    meta = soup.find("meta", attrs={"name": re.compile("^author$", re.I)})
-    if meta and meta.get("content"):
-        names.add(meta["content"])
-
     # vCard / hCard microformat
     for el in soup.select(".vcard .fn, .h-card .p-name"):
         names.add(el.get_text(" ", strip=True))
@@ -436,21 +419,6 @@ def extract_names(soup: BeautifulSoup, text: str) -> set[str]:
 
     for pattern in NAME_PATTERNS:
         candidates.update(m.group(1) for m in pattern.finditer(text))
-
-    # Common team-card markup: <h3>Jane Smith</h3><p>CEO</p>
-    for el in soup.select('[class*="team" i] h2, [class*="team" i] h3, [class*="team" i] h4, '
-                          '[class*="staff" i] h3, [class*="member" i] h3, [class*="person" i] h3, '
-                          '[class*="author" i] [class*="name" i], [class*="contact" i] [class*="name" i]'):
-        t = el.get_text(" ", strip=True)
-        if re.fullmatch(FULL_NAME, t):
-            candidates.add(t)
-
-    # Optional spaCy NER on contact-ish sentences only (keeps noise and cost down)
-    if _NLP is not None:
-        snippets = [s for s in re.split(r"(?<=[.!?\n])\s+", text)
-                    if re.search(r"contact|email|call|phone|founder|ceo|owner|director|manager", s, re.I)]
-        doc = _NLP(" ".join(snippets)[:20000])
-        candidates.update(ent.text for ent in doc.ents if ent.label_ == "PERSON")
 
     return {n for n in (_valid_name(c) for c in candidates) if n}
 
@@ -616,17 +584,25 @@ def _scrape_page(result: ScrapeResult, url: str, html: str) -> BeautifulSoup:
     link_soup = BeautifulSoup(html, PARSER)
     text = _visible_text(BeautifulSoup(html, PARSER))
     # mailto/tel/ld+json live in markup, so extract from the untouched copy
-    result.emails |= extract_emails(link_soup, text)
-    result.phones |= extract_phones(link_soup, text)
-    result.names |= extract_names(link_soup, text)
+    emails, phones, names = (f(link_soup, text) for f in (extract_emails, extract_phones, extract_names))
+    result.emails |= emails
+    result.phones |= phones
+    result.names |= names
+    for value in (*emails, *phones, *names):
+        result.sources.setdefault(value, url)  # the first page that shows it: the citation for this value
     terms, details = extract_insurance(text)
     result.insurance_terms |= terms
     for item in details:
         result.insurance_details.setdefault(item, None)
+        result.sources.setdefault("insurance", url)
+    if terms:
+        result.sources.setdefault("insurance", url)
     for addr in extract_addresses(link_soup, text):
         result.addresses.setdefault(addr, None)
+        result.sources.setdefault(addr, url)
     for area in extract_service_areas(text):
         result.service_areas.setdefault(area, None)
+        result.sources.setdefault(area, url)
     result.pages_scraped.append(url)
     result.text += "\n" + text[:150_000]
     return link_soup
@@ -642,7 +618,7 @@ ADDRESS_RE = re.compile(
     rf"\b\d{{1,6}}(?:\s+[NSEW]{{1,2}}\.?)?(?:\s+[A-Za-z0-9.'-]+){{1,5}}?\s+(?:{_STREET_TYPES})\b\.?"
     rf"(?:\s+[NSEW]{{1,2}}\b\.?)?"
     rf"(?:,?\s+(?:Suite|Ste\.?|Unit|#|Bldg\.?)\s*[\w-]+)?"
-    rf"[,\s]+[A-Z][A-Za-z .'-]{{1,30}},?\s+(?:WA|Washington|OR|Oregon|ID|Idaho)\.?,?\s+\d{{5}}(?:-\d{{4}})?\b"
+    rf"[,\s]+[A-Z][A-Za-z .'-]{{1,30}},?\s+(?:WA|Washington|OR|Oregon|ID|Idaho|TX|Texas|OK|Oklahoma)\.?,?\s+\d{{5}}(?:-\d{{4}})?\b"
 )
 SERVICE_AREA_RE = re.compile(
     r"(?i)\b(?:proudly\s+)?(?:serving|we\s+serve|service\s+areas?|areas?\s+(?:we\s+)?serve[ds]?)\b[:\s-]*"

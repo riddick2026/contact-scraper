@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 import pandas as pd
 
 import enrich
+import evidence
 from scraper import INSURANCE_UNKNOWN, normalize_url
 
 SECRETS_FILE = Path(__file__).parent / ".streamlit" / "secrets.toml"
@@ -105,6 +106,22 @@ IF COL_LENGTH(N'dbo.Vendors', N'Queue') IS NULL
         EnrichmentStatus NVARCHAR(20) NULL,    -- Pending / Done / Failed
         EnrichedAt DATETIME2(0) NULL,
         ScanRunId INT NULL;
+-- Proof: why the website is the vendor's own, and where each saved value came from (JSON {column: link})
+IF COL_LENGTH(N'dbo.Vendors', N'WebsiteEvidence') IS NULL
+    ALTER TABLE dbo.Vendors ADD WebsiteEvidence NVARCHAR(500) NULL, FieldSources NVARCHAR(MAX) NULL;
+-- Every value changed by correct_db.py, so a correction can be listed or undone
+IF OBJECT_ID(N'dbo.VendorCorrections', N'U') IS NULL
+    CREATE TABLE dbo.VendorCorrections (
+        Id          INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_VendorCorrections PRIMARY KEY,
+        RunId       NVARCHAR(40)  NOT NULL,
+        VendorId    INT           NOT NULL,
+        Field       NVARCHAR(50)  NOT NULL,
+        OldValue    NVARCHAR(MAX) NULL,
+        NewValue    NVARCHAR(MAX) NULL,
+        Reason      NVARCHAR(MAX) NULL,
+        CorrectedAt DATETIME2(0)  NOT NULL CONSTRAINT DF_VendorCorrections_At DEFAULT SYSUTCDATETIME(),
+        UndoneAt    DATETIME2(0)  NULL
+    );
 IF OBJECT_ID(N'dbo.ScanRuns', N'U') IS NULL
     CREATE TABLE dbo.ScanRuns (
         Id             INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ScanRuns PRIMARY KEY,
@@ -437,8 +454,11 @@ SOURCE_MANUAL = "Manual"
 EDITABLE_COLUMNS = ["VendorName", "VendorType", "State", "Onboarded", "LiabilityInsurance", "Website",
                     "ContactName", "Email", "Phone", "Address", "City", "Zip", "ServiceArea", "InsuranceOrBond",
                     "Notes"]
+# Columns whose origin is kept in FieldSources
+SOURCED_COLUMNS = ["VendorName", "Website", "ContactName", "Email", "Phone", "Address", "ServiceArea",
+                   "InsuranceOrBond"]
 VIEW_COLUMNS = ["Id", "Queue", "MissingFields", *EDITABLE_COLUMNS, "CompletionScore", "Region", "EmailStatus",
-                "EmailCheckedAt", "WebsiteSource", "ScrapeStatus", "LicenseNumber", "UBI", "EnrichmentStatus",
+                "EmailCheckedAt", "WebsiteSource", "WebsiteEvidence", "FieldSources", "ScrapeStatus", "LicenseNumber", "UBI", "EnrichmentStatus",
                 "EnrichedAt", "Source", "SourceFile", "ExtraData", "FirstSeen", "LastScraped", "LastEdited",
                 "LastEditedBy", "QueueLocked", "ScanRunId"]
 
@@ -510,6 +530,17 @@ def apply_changes(cfg: DbConfig, versions: dict[int, bytes], updates: dict[int, 
                 continue
             if "Website" in sets:
                 sets["WebsiteDomain"] = _domain(sets["Website"])
+                sets["WebsiteSource"] = enrich.SRC_PROVIDED if sets["Website"] else None
+                sets["WebsiteEvidence"] = evidence.HAND_ENTERED if sets["Website"] else None
+            cur.execute("SELECT FieldSources FROM dbo.Vendors WHERE Id = ?", [row_id])
+            found = cur.fetchone()
+            sources = evidence.load_sources(found[0] if found else None)
+            for c in changes:  # the person is now the source of what they typed
+                if c in SOURCED_COLUMNS:
+                    sources.pop(c, None)
+                    if sets.get(c):
+                        sources[c] = evidence.HAND_ENTERED
+            sets["FieldSources"] = evidence.dump_sources(sources)
             assignments = ", ".join(f"{c} = ?" for c in sets)
             cur.execute(
                 f"UPDATE dbo.Vendors SET {assignments}, LastEdited = SYSUTCDATETIME(), "
@@ -578,7 +609,8 @@ def apply_changes(cfg: DbConfig, versions: dict[int, bytes], updates: dict[int, 
 
 RESCAN_COLUMNS = ["Id", "VendorName", "VendorType", "State", "Website", "WebsiteDomain", "WebsiteSource",
                   "ContactName", "Email", "Phone", "InsuranceOrBond", "ScrapeStatus", "PagesScraped", "ExtraData",
-                  "Address", "City", "Zip", "ServiceArea", "EmailStatus", "QueueLocked", "Queue"]
+                  "Address", "City", "Zip", "ServiceArea", "EmailStatus", "QueueLocked", "Queue", "Region", "UBI",
+                  "LicenseNumber", "Source", "WebsiteEvidence", "FieldSources", "LastEdited"]
 
 
 def load_records(cfg: DbConfig, ids: list[int]) -> list[dict]:
@@ -765,7 +797,40 @@ def discovery_state_name(abbr: str | None) -> str:
     return discovery.STATES.get(abbr or "WA", abbr or "Washington")
 
 
+def discovery_source_link(it) -> str | None:
+    import discovery
+    return discovery.source_link(it.license_number, it.state) or it.website
+
+
 REDIVE_AFTER_DAYS = 30  # existing records deep-dived more recently than this aren't crawled again
+
+
+def _different_business(have: dict, it) -> bool:
+    """True when official IDs or states show that two same-named records are different companies."""
+    if have.get("UBI") and it.ubi:
+        return have["UBI"] != it.ubi
+    same_registry = (have.get("LicenseNumber") or "").rsplit(" ", 1)[:-1] == (it.license_number or "").rsplit(" ", 1)[:-1]
+    if have.get("LicenseNumber") and it.license_number and same_registry and have["LicenseNumber"] != it.license_number:
+        return True
+    return bool(have.get("State") and it.state and have["State"] != discovery_state_name(it.state))
+
+
+def _same_business(have: dict | None, it, by: str) -> dict | None:
+    """`have` if it can safely be treated as the same company as a discovered one, else None.
+
+    A shared name or phone alone isn't enough: two companies can share either.
+    """
+    if not have or _different_business(have, it):
+        return None
+    if by == "phone":
+        return have if _name_key(have["VendorName"]) == _name_key(it.name) else None
+    if by == "name":
+        ids = have.get("UBI") and have["UBI"] == it.ubi or \
+            have.get("LicenseNumber") and have["LicenseNumber"] == it.license_number
+        phones = _phone_keys(have["Phone"]) & _phone_keys(it.phone)
+        place = have.get("Zip") and have["Zip"] == it.zip or have.get("City") and have["City"] == it.city
+        return have if ids or phones or place else None
+    return have
 
 
 def merge_discovered(cfg: DbConfig, run_id: int, items: list, limit: int | None = None) -> tuple[int, int, int]:
@@ -781,12 +846,14 @@ def merge_discovered(cfg: DbConfig, run_id: int, items: list, limit: int | None 
     try:
         cur = conn.cursor()
         cur.execute("SELECT Id, VendorName, Phone, UBI, VendorType, ContactName, Address, City, Zip, Region, "
-                    "State, WebsiteDomain, InsuranceOrBond, LicenseNumber, "
+                    "State, WebsiteDomain, InsuranceOrBond, LicenseNumber, RecordKey, FieldSources, "
                     f"CASE WHEN EnrichedAt > DATEADD(day, -{REDIVE_AFTER_DAYS}, SYSUTCDATETIME()) "
                     "THEN 1 ELSE 0 END FROM dbo.Vendors")
         cols = ["Id", "VendorName", "Phone", "UBI", "VendorType", "ContactName", "Address", "City", "Zip",
-                "Region", "State", "WebsiteDomain", "InsuranceOrBond", "LicenseNumber", "Fresh"]
+                "Region", "State", "WebsiteDomain", "InsuranceOrBond", "LicenseNumber", "RecordKey", "FieldSources",
+                "Fresh"]
         existing = [dict(zip(cols, r)) for r in cur.fetchall()]
+        keys_used = {str(e["RecordKey"]).lower() for e in existing}
         by_ubi = {e["UBI"]: e for e in existing if e["UBI"]}
         by_name = {_name_key(e["VendorName"]): e for e in existing if e["VendorName"]}
         by_phone = {p: e for e in existing for p in _phone_keys(e["Phone"])}
@@ -799,9 +866,15 @@ def merge_discovered(cfg: DbConfig, run_id: int, items: list, limit: int | None 
         for it in items:
             state_name = discovery_state_name(it.state)
             domain = _domain(it.website) if it.website else None
-            match = (by_ubi.get(it.ubi) if it.ubi else None) or (by_domain.get(domain) if domain else None) \
-                or by_name.get(_name_key(it.name)) \
-                or next((by_phone[p] for p in _phone_keys(it.phone) if p in by_phone), None)
+            link = discovery_source_link(it)
+            sources = {c: link for c, v in (("VendorName", it.name), ("Phone", it.phone), ("ContactName", it.owner),
+                                            ("Address", it.address), ("InsuranceOrBond", it.insurance),
+                                            ("Website", it.website)) if v and link}
+            match = (by_ubi.get(it.ubi) if it.ubi else None) \
+                or (_same_business(by_domain.get(domain), it, "domain") if domain else None) \
+                or _same_business(by_name.get(_name_key(it.name)), it, "name") \
+                or next((m for p in _phone_keys(it.phone)
+                         if (m := _same_business(by_phone.get(p), it, "phone"))), None)
             if match:
                 if match["Id"] is None or match["Id"] in seen:  # None: inserted earlier in this batch
                     continue
@@ -815,20 +888,38 @@ def merge_discovered(cfg: DbConfig, run_id: int, items: list, limit: int | None 
                         fill[col] = val
                 if it.phone and not _phone_keys(match["Phone"]):
                     fill["Phone"] = it.phone
+                origin = evidence.load_sources(match.get("FieldSources"))
+                origin.update({c: link for c in fill if c in sources})
+                if origin:
+                    fill["FieldSources"] = evidence.dump_sources(origin)
                 updates.append((match["Id"], {k: v for k, v in fill.items() if v}))
             else:
                 if limit is not None and len(inserts) >= limit:
                     continue
                 key = "vendor:" + _vendor_key(it.name)
+                if key in keys_used:  # a different company with the same name
+                    key += "|" + str(it.ubi or it.license_number or domain or f"{it.state} {it.zip} {it.phone}")
+                    if key in keys_used:
+                        continue
+                keys_used.add(key)
                 inserts.append({
                     "RecordKey": key[:450], "VendorName": it.name, "VendorType": it.vendor_type, "State": state_name,
                     "Phone": it.phone, "Address": it.address, "City": it.city, "Zip": it.zip, "Region": it.region,
                     "ContactName": it.owner, "UBI": it.ubi, "LicenseNumber": it.license_number, "Source": it.source,
                     "Website": it.website, "WebsiteDomain": domain,
                     "WebsiteSource": "Web search discovery" if it.website else None,
+                    "WebsiteEvidence": "The business was found through this website" if it.website else None,
+                    "FieldSources": evidence.dump_sources(sources),
                     "InsuranceOrBond": it.insurance, "ScanRunId": run_id, "EnrichmentStatus": "Pending",
                 })
-                by_name[_name_key(it.name)] = {"Id": None}  # avoid duplicate inserts within this batch
+                # avoid duplicate inserts within this batch
+                added = {"Id": None, "VendorName": it.name, "UBI": it.ubi, "LicenseNumber": it.license_number,
+                         "State": state_name, "Phone": it.phone, "City": it.city, "Zip": it.zip}
+                by_name[_name_key(it.name)] = added
+                if it.ubi:
+                    by_ubi[it.ubi] = added
+                if domain:
+                    by_domain[domain] = added
 
         fresh_ids = {e["Id"] for e in existing if e["Fresh"]}
         members = {rec_id: ("Already in database (recent)" if rec_id in fresh_ids else "Already in database")

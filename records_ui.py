@@ -59,6 +59,8 @@ COLUMN_CONFIG = {
     "QueueLocked": st.column_config.CheckboxColumn("Moved by hand", width="small"),
     "ScanRunId": st.column_config.NumberColumn("Scan #", format="%d", width="small"),
     "WebsiteSource": st.column_config.TextColumn("Website source"),
+    "WebsiteEvidence": st.column_config.TextColumn("Website proof", width="medium"),
+    "FieldSources": st.column_config.TextColumn("Where each value came from", width="large"),
     "ScrapeStatus": st.column_config.TextColumn("Scrape status"),
     "Source": st.column_config.TextColumn("Added from", width="small"),
     "SourceFile": st.column_config.TextColumn("File"),
@@ -229,8 +231,8 @@ def record_tools(cfg: db.DbConfig, view: pd.DataFrame, edited: pd.DataFrame, ver
     busy = "Save or discard your edits first." if pending else None
     off = not selected or bool(pending)
     if tools.button(f"🔄 Rescan selected ({len(selected)})", disabled=off, key=f"{key}-rescan", help=busy
-                    or "Look for missing contact info, email, phone, insurance and website. Never overwrites "
-                       "existing values. About 5-15 seconds per record."):
+                    or "Look for missing contact info, email, phone, insurance and website. Keeps existing "
+                       "values, except ones taken from a website that turns out not to be the vendor's. About 5-15 seconds per record."):
         run(lambda: rescan(cfg, selected, notify), "rescan")
     if tools.button(f"✉️ Check emails ({len(selected)})", disabled=off, key=f"{key}-emails", help=busy
                     or "Check each selected record's emails for bad formats, typos, placeholder addresses and "
@@ -261,6 +263,7 @@ EXPORT_COLUMNS = {"VendorName": "Business_Name", "VendorType": "Trade", "Contact
                   "ServiceArea": "Service_Area", "InsuranceOrBond": "Insurance_or_Bond",
                   "LicenseNumber": "License_Number", "UBI": "UBI", "Onboarded": "Onboarded",
                   "LiabilityInsurance": "Liability_Insurance", "CompletionScore": "Completeness_Pct",
+                  "WebsiteEvidence": "Website_Proof", "FieldSources": "Sources",
                   "EnrichedAt": "Enriched_At_UTC", "Notes": "Notes", "Id": "Record_ID"}
 
 
