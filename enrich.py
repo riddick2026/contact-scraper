@@ -219,6 +219,9 @@ DIRECTORY_DOMAINS |= {
     # home-improvement media and retailers that rank for trade searches
     "thisoldhouse.com", "bobvila.com", "forbes.com", "todayshomeowner.com", "familyhandyman.com", "bankrate.com",
     "nerdwallet.com", "consumeraffairs.com", "homedepot.com", "lowes.com", "angi.com", "bhg.com", "hgtv.com",
+    # seen saved as the website of many different vendors
+    "painterguide.com", "proflooringdepot.com", "bidroom.io", "ehardhat.com", "paintz.app", "yahoo.com",
+    "contractorcheckusa.com", "theroofinglist.com", "prosinmyarea.com", "retailflooringstores.com",
     "architecturaldigest.com", "realtor.com", "investopedia.com", "roofingcalc.com", "fixr.com", "homeguide.com",
     "inspectapedia.com", "gaf.com", "owenscorning.com", "certainteed.com", "iko.com", "atlasroofing.com",
 }

@@ -139,6 +139,17 @@ def test_names_need_a_stated_role():
     assert page("Meet Jane Roe. Call Jane Roe at noon. Jane Roe, Owner of Roe Bakery") == set()
 
 
+def test_sentences_are_not_turned_into_email_addresses():
+    text = "Contact us at www.dgc-sample.com or joe [at] sample-floors [dot] com. Sale at www.shop.com"
+    assert scraper.extract_emails(scraper.BeautifulSoup(text, "html.parser"), text) == {"joe@sample-floors.com"}
+    assert scraper._clean_email("us@www.dgc-sample.com") is None
+
+
+def test_copyright_line_is_not_part_of_the_name():
+    page = scraper.BeautifulSoup("<footer>© Copyright 2020 Sample Tile. All rights reserved</footer>", "html.parser")
+    assert discovery._site_name(page, "https://locations.other.com/") == "Sample Tile"
+
+
 def test_tied_phone_numbers_are_not_picked_at_random():
     assert discovery.main_phone(["(206) 555-7378", "(206) 777-1234"], "206-555-7378 206-777-1234", "WA") is None
     assert discovery.main_phone(["(206) 555-7378", "(206) 777-1234"], "206-777-1234 (206) 777-1234 206-555-7378", "WA") == "(206) 777-1234"

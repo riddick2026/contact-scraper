@@ -680,7 +680,7 @@ def _name_candidates(soup: BeautifulSoup, url: str, titles: bool = True):
         yield meta["content"].strip()
     m = _COPYRIGHT.search(soup.get_text(" ", strip=True)[-3000:])
     if m and len(m.group(1).split()) <= 7:
-        yield m.group(1).strip(" .,-")
+        yield re.sub(r"(?i)^(?:copyright|©|\(c\)|\d{4}|[\s,.-])+", "", m.group(1)).strip(" .,-")
     if not titles:
         return
     title = (soup.title.string if soup.title and soup.title.string else "").strip()
@@ -728,7 +728,7 @@ def _check_candidate(url: str, trade: Trade, area: AreaFilter, place: str) -> Di
     if codes and not codes & STATE_AREA_CODES.get(area.state, set()) and not codes <= TOLL_FREE:
         return None  # only out-of-state numbers: a national lead-generation site or a namesake elsewhere
     name = tidy_name(_site_name(page, resp.url))[:120]
-    if not name:
+    if not name or _SLOGANY.search(name) or len(name.split()) > 8:
         return None  # the site never states a business name
     city = zip5 = address = None
     for a in extract_addresses(page, text):

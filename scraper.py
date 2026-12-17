@@ -41,7 +41,8 @@ EMAIL_RE = re.compile(
 )
 
 # Common human obfuscations: "name [at] domain [dot] com", "name (at) domain.com"
-OBFUSCATED_AT = re.compile(r"\s*[\[\(\{]\s*at\s*[\]\)\}]\s*|\s+at\s+(?=[\w-]+\s*(?:[\[\(\{]\s*dot|\.))", re.I)
+# Brackets are required: a bare "at" turned sentences ("contact us at www.x.com") into invented addresses
+OBFUSCATED_AT = re.compile(r"\s*[\[\(\{]\s*at\s*[\]\)\}]\s*", re.I)
 OBFUSCATED_DOT = re.compile(r"\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*", re.I)
 
 # File-like "emails" such as logo@2x.png that are really asset names
@@ -262,6 +263,8 @@ def _clean_email(email: str) -> str | None:
     if EMAIL_JUNK_SUFFIX.search(email):
         return None
     domain = email.rsplit("@", 1)[-1]
+    if domain.startswith("www."):
+        return None  # a web address, not a mailbox
     if any(domain == d or domain.endswith("." + d) for d in EMAIL_JUNK_DOMAINS):
         return None
     # Hashes from tracking scripts e.g. 3f2a9c...@sentry.io
