@@ -347,9 +347,9 @@ def _search_site(rec: dict, search: enrich.WebSearch, trusted: set[str], max_pag
         if skip_domain and db._domain(res.pages_scraped[0]) == skip_domain:
             return None
         why = evidence.website_proof(rec, res.text, res.phones, trusted)
-        if why or trusted or not res.pages_scraped:
+        if why or not res.pages_scraped:
             return why
-        return _names_itself(res.pages_scraped[0], rec, res.phones, res.text)  # nothing official to compare with
+        return _names_itself(res.pages_scraped[0], rec, res.phones, res.text)
 
     url, source, why, rejected = enrich.find_website(search, rec.get("VendorName") or "", _location(rec), proof,
                                                      phone=phone, crawl=crawl_site)
@@ -531,8 +531,9 @@ def recheck(rec: dict, registry: list | None, search: enrich.WebSearch, critical
             if not loaded:
                 review.append(f"Website didn't load ({result.status})")
         elif not loaded:
-            source = enrich.SRC_UNVERIFIED
-            review.append(f"Website didn't load ({result.status}), so its details can't be confirmed")
+            # Often temporary (rate limits, bot blocking): leave the record as it is rather than demote it
+            return Recheck({}, [], [f"Website didn't load ({result.status}), so this record was not checked. "
+                                    "Run it again later."])
         elif source == SRC_WEB_DISCOVERY:
             found = discovery.confirm_site(site, rec.get("VendorType"), _state(rec))
             if found and db._name_key(found.name) == db._name_key(rec.get("VendorName")):
@@ -545,15 +546,15 @@ def recheck(rec: dict, registry: list | None, search: enrich.WebSearch, critical
                 review.append(f"The site calls the business \"{found.name}\"" if found else
                               "The site doesn't clearly state this business name, trade and area")
         else:
-            why = evidence.website_proof(rec, result.text, result.phones, trusted)
-            if not why and not trusted:
-                why = _names_itself(site, rec, result.phones, result.text)  # no license on record: the site must name the business
+            # The registry's phone is often the owner's cell, so a site can also prove itself by name
+            why = (evidence.website_proof(rec, result.text, result.phones, trusted)
+                   or _names_itself(site, rec, result.phones, result.text))
             if why:
                 source = enrich.SRC_FOUND
             elif not trusted:
                 source = enrich.SRC_UNVERIFIED
-                review.append("No official phone number to compare the website with, and the site doesn't clearly "
-                              "state this business name, trade and area, so its owner can't be confirmed")
+                review.append("No official phone number to compare the website with, and the site doesn't prove "
+                              "by its name and domain that it's this business's, so its owner can't be confirmed")
             else:
                 old_domain = db._domain(site)
                 reasons.append(f"Website: {old_domain} shows neither the registry phone number, the license number, "

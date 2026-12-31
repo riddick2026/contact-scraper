@@ -79,9 +79,10 @@ def test_wrong_site_is_cleared_when_no_better_one_exists():
     assert got.fields["Queue"] == "Secondary" and got.fields["Phone"] == "(206) 555-7378"
 
 
-def test_undecidable_site_is_flagged_not_trusted():
+def test_site_that_does_not_load_leaves_the_record_alone():
+    # Often a rate limit or bot block: never demote a vendor over it, just flag it
     got = recheck(rec={**EL, "Website": "https://down.example/"})
-    assert got.fields["WebsiteSource"] == enrich.SRC_UNVERIFIED and got.fields["Queue"] == "Secondary" and got.review
+    assert got.fields == {} and "didn't load" in got.review[0]
 
 
 def test_registry_outage_changes_nothing():
