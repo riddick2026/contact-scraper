@@ -192,6 +192,8 @@ The app saves a value only when a source states it, and keeps a link to that sou
 - **Phone, address, city:** the registry's. Without a registry entry, what the site states; if a site shows several equally, the field stays empty.
 - **Businesses found by web search:** the site must state a business name, the trade (in its title, headings, description or domain) and the area.
 - **Merging:** records with the same name or phone number are merged only if their license, state ID or location also agrees.
+- **Shared website or email:** a vendor's own site and inbox are theirs alone. If the same website or email is saved on more than one record, every record holding it is kept out of Primary and marked **[WEBSITE SHARED WITH ANOTHER VENDOR]** or **[EMAIL SHARED WITH ANOTHER VENDOR]** until someone checks it. That catches directories and lead-generation networks no list knows about yet. A value typed in by hand is trusted and not flagged.
+- **Directories:** besides a list of known directory, review and lead-generation sites, sites named like guides, finders, "check" sites or "the … list", and domains ending in .contractors, .directory, .reviews and similar, are never accepted as a vendor's website.
 
 Two limits: "licensed, bonded & insured" wording is the vendor's own claim, not proof of coverage, and the email check confirms that a domain accepts mail, not that the mailbox exists.
 

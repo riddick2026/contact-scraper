@@ -139,6 +139,9 @@ def rescan(cfg: db.DbConfig, ids: list[int], notify: Notify) -> None:
             try:
                 fields, note = fut.result()
                 db.save_enrichment(cfg, rec["Id"], fields)
+                routed = db.reroute(cfg, [rec["Id"]], critical)  # adds the shared-website/email checks
+                if not rec.get("QueueLocked"):
+                    fields["Queue"] = "Primary" if routed["Primary"] else "Secondary"
             except Exception as exc:  # noqa: BLE001 - one bad record shouldn't stop the batch
                 fields, note = {}, f"error: {type(exc).__name__}"
             results.append((rec, fields, note))

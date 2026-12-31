@@ -207,6 +207,10 @@ def _run(cfg, run_id: int, params: ScanParams, state: RunState, discover: bool) 
                     continue  # left Pending for a later resume
                 try:
                     db.save_enrichment(cfg, rec["Id"], fields)
+                    # Shared-website/email checks need the whole table, so routing is finished here
+                    routed = db.reroute(cfg, [rec["Id"]], params.critical)
+                    if not rec.get("QueueLocked"):
+                        fields["Queue"] = routing.PRIMARY if routed["Primary"] else routing.SECONDARY
                 except Exception as exc:  # noqa: BLE001
                     note = f"couldn't save ({exc})"
                 state.done += 1

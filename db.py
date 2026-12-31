@@ -1017,33 +1017,95 @@ def set_queue(cfg: DbConfig, ids: list[int], queue: str) -> int:
         conn.close()
 
 
+def _emails_in(value) -> list[str]:
+    return [a.strip().lower() for a in re.split(r"[,;\s]+", str(value or "")) if "@" in a]
+
+
+def _hand_entered(sources, field: str) -> bool:
+    import evidence
+    return evidence.load_sources(sources).get(field) == evidence.HAND_ENTERED
+
+
+def shared_contacts(cur) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
+    """{website domain: record Ids} and {email: record Ids} across the whole table."""
+    cur.execute("SELECT Id, WebsiteDomain, Email FROM dbo.Vendors")
+    by_domain: dict[str, set[int]] = {}
+    by_email: dict[str, set[int]] = {}
+    for rec_id, domain, email in cur.fetchall():
+        if domain and str(domain).strip():
+            by_domain.setdefault(str(domain).strip().lower(), set()).add(int(rec_id))
+        for a in _emails_in(email):
+            by_email.setdefault(a, set()).add(int(rec_id))
+    return by_domain, by_email
+
+
+def mark_shared(rows: list[dict], by_domain: dict[str, set[int]], by_email: dict[str, set[int]]) -> None:
+    """Flag records whose website or an email is also saved on a different record (see routing).
+
+    A value a person typed in (Website proof / Sources say "Entered by hand") is trusted and not flagged.
+    """
+    import evidence
+    import routing
+    for r in rows:
+        rid = int(r["Id"])
+        domain = str(r.get("WebsiteDomain") or "").strip().lower()
+        r[routing.SHARED_WEBSITE] = bool(
+            domain and by_domain.get(domain, {rid}) - {rid}
+            and r.get("WebsiteEvidence") != evidence.HAND_ENTERED)
+        r[routing.SHARED_EMAIL] = bool(
+            any(by_email.get(a, {rid}) - {rid} for a in _emails_in(r.get("Email")))
+            and not _hand_entered(r.get("FieldSources"), "Email"))
+
+
+def _sharing_partners(by_domain, by_email, ids: set[int]) -> set[int]:
+    """Records that share a website domain or an email with any of `ids`."""
+    out: set[int] = set()
+    for group in (*by_domain.values(), *by_email.values()):
+        if len(group) > 1 and group & ids:
+            out |= group
+    return out
+
+
 def reroute(cfg: DbConfig, ids: list[int] | None = None, critical: list[str] | None = None,
             unlock: bool = False) -> dict[str, int]:
     """Recompute Queue/MissingFields/CompletionScore for the given records (all if None).
 
-    unlock=True also clears hand moves first, handing the records back to automatic routing.
+    Records that share a website or email with them are re-routed too (so the record found first
+    also leaves Primary), as are records flagged as sharing before (so one that no longer shares
+    goes back). unlock=True also clears hand moves first, handing the records back to automatic routing.
     """
     import routing
     critical = critical or critical_fields(cfg)
+    if ids is not None and not ids:
+        return {"Primary": 0, "Secondary": 0}
     conn = connect(cfg)
     try:
         cur = conn.cursor()
-        where = f" WHERE Id IN ({', '.join(str(int(i)) for i in ids)})" if ids else ""
-        if ids is not None and not ids:
-            return {"Primary": 0, "Secondary": 0}
         if unlock:
-            cur.execute(f"UPDATE dbo.Vendors SET QueueLocked = 0{where}")
+            cur.execute(f"UPDATE dbo.Vendors SET QueueLocked = 0 WHERE Id IN ({', '.join(str(int(i)) for i in ids)})"
+                        if ids else "UPDATE dbo.Vendors SET QueueLocked = 0")
+        by_domain, by_email = shared_contacts(cur)
+        where = ""
+        if ids:
+            wanted = {int(i) for i in ids} | _sharing_partners(by_domain, by_email, {int(i) for i in ids})
+            cur.execute("SELECT Id FROM dbo.Vendors WHERE MissingFields LIKE N'%SHARED WITH ANOTHER VENDOR%'")
+            wanted |= {int(r[0]) for r in cur.fetchall()}
+            where = f" WHERE Id IN ({', '.join(str(i) for i in sorted(wanted))})"
         cur.execute(f"SELECT {', '.join(RESCAN_COLUMNS)} FROM dbo.Vendors{where}")
         rows = [dict(zip(RESCAN_COLUMNS, r)) for r in cur.fetchall()]
+        mark_shared(rows, by_domain, by_email)
+        requested = {int(i) for i in ids} if ids else None
         counts = {"Primary": 0, "Secondary": 0}
         params = []
         for r in rows:
             f = routing.route(r, critical)
             queue = f.get("Queue", r["Queue"])
-            counts[queue] += 1
+            if requested is None or int(r["Id"]) in requested:
+                counts[queue] += 1  # counts cover the records asked about, not their sharing partners
             params.append([queue, f["MissingFields"], f["CompletionScore"], r["Id"]])
-        cur.executemany("UPDATE dbo.Vendors SET Queue = ?, MissingFields = ?, CompletionScore = ? WHERE Id = ?",
-                        params)
+        if params:
+            cur.executemany("UPDATE dbo.Vendors SET Queue = ?, MissingFields = ?, CompletionScore = ? WHERE Id = ?",
+                            params)
         conn.commit()
         return counts
     finally:

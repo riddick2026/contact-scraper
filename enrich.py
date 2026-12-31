@@ -229,7 +229,12 @@ DIRECTORY_DOMAINS |= {
 DIRECTORY_WORDS = re.compile(
     r"directory|lookup|listing|bestpros|bestof|toprated|top10|reviews?|nearme|near-me|findlocal|"
     r"hireapro|getquotes|quotes|leads|ready\b|nationwide|yellow|pages|chamber|association|biaof|"
-    r"members\.|ratings|findtrusted|findroofing|findplumb|listcentral|bizs\b", re.I)
+    r"members\.|ratings|findtrusted|findroofing|findplumb|listcentral|bizs\b|"
+    # contractor guides, finders, check/verify sites and "the X list" sites (painterguide, contractorcheckusa,
+    # theroofinglist): seen saved as many different vendors' websites
+    r"guides?\b|guide\.|finder|contractorcheck|checkusa|verifycontractor|thelist|[a-z]list\.|prosinmy|inmyarea", re.I)
+# Domain endings used by directories and review sites rather than a single business
+DIRECTORY_TLDS = (".contractors", ".directory", ".reviews", ".guide", ".guru", ".expert", ".deals")
 DIRECTORY_TITLE = re.compile(r"\b(top \d+|best \d+|\d+ best|directory|near me|list of|reviews? (of|for))\b", re.I)
 
 
@@ -244,7 +249,7 @@ def _is_directory(url: str, title: str = "") -> bool:
     reg = _registered_domain(host)
     if reg.split(".")[0] in TRADE_WORD_DOMAINS:
         return True
-    if reg in DIRECTORY_DOMAINS or host.endswith((".gov", ".edu", ".org")) or "google." in host:
+    if reg in DIRECTORY_DOMAINS or host.endswith((".gov", ".edu", ".org", *DIRECTORY_TLDS)) or "google." in host:
         return True
     return bool(DIRECTORY_WORDS.search(host) or DIRECTORY_TITLE.search(title))
 

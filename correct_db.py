@@ -247,6 +247,7 @@ def main() -> None:
         if not plan:
             raise SystemExit("Run the check first (the same command without --apply).")
         run_id, skipped = apply(cfg, plan, args.include_edited)
+        db.reroute(cfg)  # whole table: the shared-website/email checks compare records with each other
         write_report(cfg, plan, args.include_edited, "corrected", skipped, run_id)
         plan_file(cfg.database).unlink()
         print(f"Saved. To undo: correct_db.py {cfg.database} --undo {run_id}")

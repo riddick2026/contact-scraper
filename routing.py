@@ -23,13 +23,25 @@ def _filled(value) -> bool:
 UNPROVEN_SOURCES = {"Unverified", "Found by search (verify)"}
 
 
+# Set by db.mark_shared(): the website / an email is also saved on a different vendor's record.
+# A vendor's own site and inbox are theirs alone, so a shared one is almost always a directory, a
+# lead-generation network or a mismatch, and it needs a person to look before outreach.
+SHARED_WEBSITE, SHARED_EMAIL = "_SharedWebsite", "_SharedEmail"
+SHARED_WEBSITE_LABEL = "[WEBSITE SHARED WITH ANOTHER VENDOR]"
+SHARED_EMAIL_LABEL = "[EMAIL SHARED WITH ANOTHER VENDOR]"
+
+
 def _website(r) -> bool:
-    """A website counts only once it's proven to be the vendor's (see evidence.website_proof)."""
-    return _filled(r.get("Website")) and r.get("WebsiteSource") not in UNPROVEN_SOURCES
+    """A website counts only once it's proven to be the vendor's (see evidence.website_proof) and isn't
+    also saved on another vendor's record."""
+    return (_filled(r.get("Website")) and r.get("WebsiteSource") not in UNPROVEN_SOURCES
+            and not r.get(SHARED_WEBSITE))
 
 
 def _website_label(r) -> str:
-    return "[WEBSITE NOT VERIFIED]" if _filled(r.get("Website")) else "[NO DOMAIN FOUND]"
+    if not _filled(r.get("Website")):
+        return "[NO DOMAIN FOUND]"
+    return SHARED_WEBSITE_LABEL if r.get(SHARED_WEBSITE) else "[WEBSITE NOT VERIFIED]"
 
 
 def _email_matches(r) -> bool:
@@ -51,12 +63,15 @@ def _email(r) -> bool:
 
 
 def _valid_email(r) -> bool:
-    return _email(r) and checks.email_status_is_ok(r.get("EmailStatus")) and _email_matches(r)
+    return (_email(r) and checks.email_status_is_ok(r.get("EmailStatus")) and _email_matches(r)
+            and not r.get(SHARED_EMAIL))
 
 
 def _valid_email_label(r) -> str:
     if not _email(r):
         return "[MISSING: EMAIL]"
+    if r.get(SHARED_EMAIL):
+        return SHARED_EMAIL_LABEL
     if not r.get("EmailStatus"):
         return "[EMAIL NOT CHECKED]"
     if not _email_matches(r):
