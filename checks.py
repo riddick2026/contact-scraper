@@ -60,7 +60,24 @@ DISPOSABLE_DOMAINS = {
     "maildrop.cc", "throwawaymail.com", "fakeinbox.com", "mintemail.com",
 }
 
-_resolver = dns.resolver.Resolver()
+def _make_resolver() -> dns.resolver.Resolver:
+    """The system resolver; if its settings can't be read (e.g. a search domain over 63
+    characters, as in Azure Cloud Shell), just its nameservers, else public DNS."""
+    try:
+        return dns.resolver.Resolver()
+    except (dns.exception.DNSException, OSError):
+        resolver = dns.resolver.Resolver(configure=False)
+        try:
+            with open("/etc/resolv.conf") as conf:
+                servers = [p[1] for p in (line.split() for line in conf)
+                           if len(p) > 1 and p[0] == "nameserver"]
+        except OSError:
+            servers = []
+        resolver.nameservers = servers or ["1.1.1.1", "8.8.8.8"]
+        return resolver
+
+
+_resolver = _make_resolver()
 _resolver.lifetime = 6.0
 _domain_cache: dict[str, str] = {}
 _cache_lock = threading.Lock()
