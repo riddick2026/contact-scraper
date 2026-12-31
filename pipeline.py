@@ -297,6 +297,15 @@ def _from_site(result: ScrapeResult, rec: dict, site: str) -> tuple[dict, dict]:
     return {c: v for c, v in values.items() if v}, pages
 
 
+def _names_itself(site: str, rec: dict) -> str | None:
+    """Proof for a vendor with no official phone or license to compare with: the site's own name is
+    the business's name, and it says it does this trade in this area (directories never pass)."""
+    found = discovery.confirm_site(site, rec.get("VendorType"), _state(rec))
+    if found and db._name_key(found.name) == db._name_key(rec.get("VendorName")):
+        return "The site states this business name, trade and area"
+    return None
+
+
 def _search_site(rec: dict, search: enrich.WebSearch, trusted: set[str], max_pages: int,
                  skip_domain: str | None = None) -> tuple[str, str, str, ScrapeResult | None, list[str]]:
     """Find a site that proves it's the vendor's: (url, source label, proof, crawl of it, rejected sites)."""
@@ -306,7 +315,10 @@ def _search_site(rec: dict, search: enrich.WebSearch, trusted: set[str], max_pag
     def proof(res: ScrapeResult) -> str | None:
         if skip_domain and db._domain(res.pages_scraped[0]) == skip_domain:
             return None
-        return evidence.website_proof(rec, res.text, res.phones, trusted)
+        why = evidence.website_proof(rec, res.text, res.phones, trusted)
+        if why or trusted or not res.pages_scraped:
+            return why
+        return _names_itself(res.pages_scraped[0], rec)  # nothing official to compare with
 
     url, source, why, rejected = enrich.find_website(search, rec.get("VendorName") or "", _location(rec), proof,
                                                      phone=phone, crawl=crawl_site)
@@ -503,11 +515,14 @@ def recheck(rec: dict, registry: list | None, search: enrich.WebSearch, critical
                               "The site doesn't clearly state this business name, trade and area")
         else:
             why = evidence.website_proof(rec, result.text, result.phones, trusted)
+            if not why and not trusted:
+                why = _names_itself(site, rec)  # no license on record: the site must name the business
             if why:
                 source = enrich.SRC_FOUND
             elif not trusted:
                 source = enrich.SRC_UNVERIFIED
-                review.append("No official phone number to compare the website with, so its owner can't be confirmed")
+                review.append("No official phone number to compare the website with, and the site doesn't clearly "
+                              "state this business name, trade and area, so its owner can't be confirmed")
             else:
                 old_domain = db._domain(site)
                 reasons.append(f"Website: {old_domain} shows neither the registry phone number, the license number, "
