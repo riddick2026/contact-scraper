@@ -16,6 +16,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import checks
 import db
@@ -297,11 +298,41 @@ def _from_site(result: ScrapeResult, rec: dict, site: str) -> tuple[dict, dict]:
     return {c: v for c, v in values.items() if v}, pages
 
 
-def _names_itself(site: str, rec: dict) -> str | None:
-    """Proof for a vendor with no official phone or license to compare with: the site's own name is
-    the business's name, and it says it does this trade in this area (directories never pass)."""
-    found = discovery.confirm_site(site, rec.get("VendorType"), _state(rec))
-    if found and db._name_key(found.name) == db._name_key(rec.get("VendorName")):
+def _compact(text: str, state: str) -> str:
+    """Letters and digits only, without company suffixes or the state ("Atlas Roofing WA LLC" -> atlasroofing)."""
+    low = re.sub(r"\b(llc|inc|co|company|corp|the)\b", " ", str(text or "").lower().replace("&", " and "))
+    low = re.sub(rf"\b({state.lower()}|{discovery.STATES.get(state, '').lower()})\b", " ", low)
+    return re.sub(r"[^a-z0-9]", "", low)
+
+
+def _domain_label(host: str, state: str) -> str:
+    """The name part of a domain, without a trailing suffix or state (bowersplumbingllc.com -> bowersplumbing)."""
+    label = re.sub(r"[^a-z0-9]", "", enrich._registered_domain(host).split(".")[0])
+    return re.sub(rf"(llc|inc|co|corp|{state.lower()})$", "", label)
+
+
+def _names_itself(site: str, rec: dict, site_phones=(), text: str = "") -> str | None:
+    """Proof for a vendor with no official phone or license to compare with. One of:
+    - the site's domain is the business's name, and the site shows a local phone number;
+    - the domain is most of the name (or the name plus a word), the site states the full name and
+      shows a local phone number;
+    - the site's own name is the business's name and it says it does this trade in this area.
+    Directories never pass."""
+    state = _state(rec)
+    name = rec.get("VendorName") or ""
+    host = urlparse(site if "//" in site else f"//{site}").hostname or ""
+    if not host or enrich._is_directory(site, ""):
+        return None
+    label, key = _domain_label(host, state), _compact(name, state)
+    local = any(d[:3] in discovery.STATE_AREA_CODES.get(state, set()) for d in evidence.phone_digits(",".join(site_phones)))
+    if local and len(key) >= 6 and label == key:
+        return f"The site's domain ({host}) is the business's name and the site shows a local phone number"
+    shorter = min(len(label), len(key))
+    if (local and shorter >= 10 and (key.startswith(label) or label.startswith(key))
+            and evidence.full_name_in_text(name, text)):
+        return f"The site's domain ({host}) matches the business's name, and the site states the full name and a local phone number"
+    found = discovery.confirm_site(site, rec.get("VendorType"), state)
+    if found and _compact(found.name, state) == key:
         return "The site states this business name, trade and area"
     return None
 
@@ -318,7 +349,7 @@ def _search_site(rec: dict, search: enrich.WebSearch, trusted: set[str], max_pag
         why = evidence.website_proof(rec, res.text, res.phones, trusted)
         if why or trusted or not res.pages_scraped:
             return why
-        return _names_itself(res.pages_scraped[0], rec)  # nothing official to compare with
+        return _names_itself(res.pages_scraped[0], rec, res.phones, res.text)  # nothing official to compare with
 
     url, source, why, rejected = enrich.find_website(search, rec.get("VendorName") or "", _location(rec), proof,
                                                      phone=phone, crawl=crawl_site)
@@ -516,7 +547,7 @@ def recheck(rec: dict, registry: list | None, search: enrich.WebSearch, critical
         else:
             why = evidence.website_proof(rec, result.text, result.phones, trusted)
             if not why and not trusted:
-                why = _names_itself(site, rec)  # no license on record: the site must name the business
+                why = _names_itself(site, rec, result.phones, result.text)  # no license on record: the site must name the business
             if why:
                 source = enrich.SRC_FOUND
             elif not trusted:
